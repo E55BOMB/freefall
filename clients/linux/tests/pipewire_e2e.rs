@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use freefall_linux::{pixels, portal_dbus::FrameSource, pw::PipeWireFrames};
+use freefall_linux::{pixels, portal::Stream, portal_dbus::FrameSource, pw::PipeWireFrames};
 
 #[test]
 #[ignore = "requires the private server in clients/linux/scripts/pipewire_e2e.py"]
@@ -14,7 +14,11 @@ fn private_video_stream() {
     let runtime = std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap();
     let node = std::env::var("FREEFALL_TEST_NODE").unwrap().parse().unwrap();
     let socket = UnixStream::connect(Path::new(&runtime).join("freefall-test")).unwrap();
-    let mut source = PipeWireFrames::start(OwnedFd::from(socket).into(), node).unwrap();
+    let stream = Stream {
+        node,
+        ..Default::default()
+    };
+    let mut source = PipeWireFrames::start(OwnedFd::from(socket).into(), &stream).unwrap();
     let read = |frames: &PipeWireFrames| {
         let f = frames.current().expect("a frame is available when start returns");
         assert_eq!([f.width, f.height], [320, 240]);
