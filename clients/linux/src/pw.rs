@@ -524,15 +524,27 @@ mod tests {
         use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!("freefall-dmabuf-{}", std::process::id()));
         let mut file = std::fs::File::create(&path).unwrap();
-        let bytes: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        // 64 KiB aligns on Linux systems with 4, 16 or 64 KiB pages. The
+        // two regions differ, so accidentally mapping at zero cannot pass.
+        let map_offset = 65_536;
+        let mut bytes: Vec<u8> = (0..=255).cycle().take(map_offset * 2).collect();
+        for b in &mut bytes[map_offset..] {
+            *b ^= 0x7d;
+        }
         file.write_all(&bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let fd = file.as_raw_fd();
         assert_eq!(read_dmabuf(fd, 0, 10, 20, 8192).unwrap(), bytes[10..30]);
-        assert_eq!(read_dmabuf(fd, 0, 4096, 4096, 0).unwrap(), bytes[4096..]);
+        assert_eq!(read_dmabuf(fd, 0, 4096, 4096, 0).unwrap(), bytes[4096..8192]);
         // spa_data.mapoffset is the mmap base, not extra image bytes.
-        assert_eq!(read_dmabuf(fd, 4096, 0, 20, 8192).unwrap(), bytes[4096..4116]);
-        assert_eq!(read_dmabuf(fd, 4096, 10, 20, 8192).unwrap(), bytes[4106..4126]);
+        assert_eq!(
+            read_dmabuf(fd, map_offset, 0, 20, 8192).unwrap(),
+            bytes[map_offset..map_offset + 20]
+        );
+        assert_eq!(
+            read_dmabuf(fd, map_offset, 10, 20, 8192).unwrap(),
+            bytes[map_offset + 10..map_offset + 30]
+        );
         // Past the buffer's size, empty, or no descriptor: nothing is mapped.
         assert_eq!(read_dmabuf(fd, 0, 4096, 4097, 8192), None);
         assert_eq!(read_dmabuf(fd, 0, 0, 0, 8192), None);
