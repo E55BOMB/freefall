@@ -1141,13 +1141,23 @@ class Session:
             if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
                 b.recording = Recording(t.title, self.target_app)
 
+            entered = False
+
             async def run_plan():
+                nonlocal entered
+                entered = True
                 try:
                     return await self.plan(b, t, routine)
                 finally:
                     self._restore_mode(previous)
 
             self.job = asyncio.create_task(run_plan())
+
+            def restore_if_cancelled_before_start(job):
+                if job.cancelled() and not entered and self.job is job:
+                    self._restore_mode(previous)
+
+            self.job.add_done_callback(restore_if_cancelled_before_start)
         except Exception:
             self.mode = previous
             raise
@@ -1351,13 +1361,23 @@ class Session:
             self.asked.discard(t.id)
             self.current = t.id
 
+            entered = False
+
             async def run_instant_job():
+                nonlocal entered
+                entered = True
                 try:
                     return await self.run_instant(t, intent, decider)
                 finally:
                     self._restore_mode(previous)
 
             self.job = asyncio.create_task(run_instant_job())
+
+            def restore_if_cancelled_before_start(job):
+                if job.cancelled() and not entered and self.job is job:
+                    self._restore_mode(previous)
+
+            self.job.add_done_callback(restore_if_cancelled_before_start)
         except Exception:
             self.mode = previous
             raise
