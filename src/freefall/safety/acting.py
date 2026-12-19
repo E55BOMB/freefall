@@ -12,11 +12,14 @@ an alias).
 The lock is flock on macOS and Linux and msvcrt.locking on Windows. Both
 belong to the open file, so a run that crashes or is killed lets go at once,
 and two sessions in one brain exclude each other like two processes do.
+On Windows a just-killed holder's handle can take a moment to close; the
+lock retries briefly there so the next run does not see a stale refusal.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -31,6 +34,10 @@ except ImportError:  # macOS and Linux: fcntl.flock above
     msvcrt = None
 
 FILE_NAME = "acting.lock"
+# On Windows msvcrt.locking is released when the dead holder's handle closes,
+# which can trail TerminateProcess + wait() by tens of milliseconds.
+LOCK_WAIT_S = 0.25
+LOCK_RETRY_S = 0.01
 MESSAGE = (
     "Another Freefall agent is acting on this computer. Stop it first (Esc twice, or Stop in the app), then try again."
 )
@@ -80,8 +87,9 @@ def _try_lock(fd: int) -> bool:
 
 @contextmanager
 def acting() -> Iterator[None]:
-    """Hold the acting lock for the block; AgentActing at once if another run
-    holds it, LockUnavailable if the lock file cannot be opened."""
+    """Hold the acting lock for the block; AgentActing if another run holds
+    it (after a brief retry for Windows handle teardown), LockUnavailable if
+    the lock file cannot be opened."""
     path = lock_path()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -89,7 +97,18 @@ def acting() -> Iterator[None]:
     except OSError as exc:
         raise LockUnavailable(exc) from None
     try:
-        if not _try_lock(fd):
+        locked = _try_lock(fd)
+        if not locked and fcntl is None and msvcrt is not None:
+            deadline = time.monotonic() + LOCK_WAIT_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(LOCK_RETRY_S, remaining))
+                if _try_lock(fd):
+                    locked = True
+                    break
+        if not locked:
             raise AgentActing()
         try:
             yield

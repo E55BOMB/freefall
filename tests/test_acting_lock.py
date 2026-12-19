@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +57,67 @@ def test_another_process_holds_it_until_it_dies():
         holder.wait(10)
     with acting.acting():
         pass
+
+
+def test_windows_retries_a_just_released_lock(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_try(fd):
+        calls.append(fd)
+        return len(calls) >= 3
+
+    monkeypatch.setattr(acting, "lock_path", lambda: tmp_path / acting.FILE_NAME)
+    monkeypatch.setattr(acting, "fcntl", None)
+    monkeypatch.setattr(acting, "msvcrt", SimpleNamespace(LK_UNLCK=0, locking=lambda *a: None))
+    monkeypatch.setattr(acting, "_try_lock", fake_try)
+    monkeypatch.setattr(acting.time, "sleep", lambda _: None)
+    with acting.acting():
+        pass
+    assert len(calls) == 3
+
+
+def test_windows_retry_gives_up_after_the_bound(monkeypatch, tmp_path):
+    now = [0.0]
+    sleeps = []
+    calls = []
+
+    def fake_try(fd):
+        calls.append(fd)
+        return False
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(acting, "lock_path", lambda: tmp_path / acting.FILE_NAME)
+    monkeypatch.setattr(acting, "fcntl", None)
+    monkeypatch.setattr(acting, "msvcrt", SimpleNamespace(LK_UNLCK=0, locking=lambda *a: None))
+    monkeypatch.setattr(acting, "_try_lock", fake_try)
+    monkeypatch.setattr(acting.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(acting.time, "sleep", fake_sleep)
+    with pytest.raises(AgentActing):
+        with acting.acting():
+            pass
+    assert len(calls) > 1
+    assert sum(sleeps) == pytest.approx(acting.LOCK_WAIT_S)
+
+
+def test_non_windows_refuses_without_retrying(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_try(fd):
+        calls.append(fd)
+        return False
+
+    monkeypatch.setattr(acting, "lock_path", lambda: tmp_path / acting.FILE_NAME)
+    monkeypatch.setattr(acting, "fcntl", object())
+    monkeypatch.setattr(acting, "msvcrt", None)
+    monkeypatch.setattr(acting, "_try_lock", fake_try)
+    monkeypatch.setattr(acting.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(AgentActing):
+        with acting.acting():
+            pass
+    assert len(calls) == 1
 
 
 def test_the_lock_is_fixed_per_user_not_per_data_dir(tmp_path, monkeypatch):
