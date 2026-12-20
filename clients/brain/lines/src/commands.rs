@@ -186,7 +186,8 @@ pub(crate) fn res() -> &'static Res {
         Res {
             prefix: PyRe::plain(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?"),
             call: PyRe::plain(r"^([A-Za-z_]+)\((.*)\)\s*;?$"),
-            verb: PyRe::plain(r"([A-Za-z_]+)\b(.*)$"),
+            // Structural breaks are rejected before matching. Keep quoted LF.
+            verb: PyRe::new(r"([A-Za-z_]+)\b(.*)$", dotall),
             num: PyRe::plain(NUM),
             element: PyRe::new(r"#(\d{1,6})\b(.*)$", dotall),
             point: PyRe::new(&format!(r"({NUM})[\s,]+({NUM})(.*)$"), dotall),
@@ -594,6 +595,10 @@ pub fn parse_line(
         return Some(Parsed::Command(Command::new(&verb, args! {"text" => t}, raw, index)));
     }
 
+    // A quoted suffix cannot hide a break in a command that takes no text.
+    if verb != "task" && rest.chars().any(|ch| LINE_BREAKS.contains(&ch)) {
+        return bad(LINE_BREAK_REASON.into());
+    }
     let tokens: Vec<&str> = r.sep.split(&rest).into_iter().filter(|t| !t.is_empty()).collect();
     let first_is_num = tokens.first().is_some_and(|t| starts_with_num(t));
     let cmd = |verb: &str, a: Map<String, Value>| Some(Parsed::Command(Command::new(verb, a, raw, index)));

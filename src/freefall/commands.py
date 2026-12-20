@@ -420,7 +420,9 @@ def parse_line(
         return None
     if _unquoted_line_break(s):
         return Rejected(raw=s, reason=LINE_BREAK_REASON, index=index)
-    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+    # The guard above rejects structural breaks. Keep a quoted LF in
+    # the argument so the gate can assess the full text.
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", s, re.S)
     if not m:
         return None
     verb = m.group(1).lower()
@@ -443,7 +445,7 @@ def parse_line(
 
     verb_word = m.group(1)
     if verb == "ink":
-        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
+        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest, re.S)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
         if sub_verb not in INK_VERBS:
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
@@ -490,6 +492,9 @@ def parse_line(
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
+    # A quoted suffix cannot hide a break in a command that takes no text.
+    if verb != "task" and any(ch in LINE_BREAKS for ch in rest):
+        return bad(LINE_BREAK_REASON)
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 
     if verb in {"move", "double"}:

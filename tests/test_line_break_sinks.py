@@ -42,12 +42,21 @@ def test_line_parser_feed_rejects_the_whole_payload_as_one_line():
     assert parsed[0].reason == LINE_BREAK_REASON
 
 
-def test_quoted_text_keeps_line_breaks_for_the_gate_and_shows_them_safely():
-    parsed = parse_line('type "line one\rline two"')
+@pytest.mark.parametrize(("brk", "escaped"), [("\r", "\\r"), ("\n", "\\n")])
+def test_quoted_text_keeps_line_breaks_for_the_gate_and_shows_them_safely(monkeypatch, brk, escaped):
+    as_brain_host(monkeypatch, "linux")
+    parsed = parse_line(f'type "line one{brk}line two"')
     assert isinstance(parsed, Command)
-    assert parsed.args["text"] == "line one\rline two"
+    assert parsed.args["text"] == f"line one{brk}line two"
+    verdict = asyncio.run(SafetyGate(FakeDecider({"risk": 0}), platform="linux").check(parsed))
+    assert verdict.action == "confirm" and verdict.reason == "multiline text presses Return"
     shown = describe_command(parsed)
-    assert "\r" not in shown and "line one\\rline two" in shown
+    assert brk not in shown and f"line one{escaped}line two" in shown
+
+
+def test_a_quoted_suffix_cannot_hide_a_break_after_a_key():
+    parsed = parse_line('press return "line one\nline two"')
+    assert isinstance(parsed, Rejected) and parsed.reason == LINE_BREAK_REASON
 
 
 def test_crlf_line_endings_still_parse_as_one_command():
