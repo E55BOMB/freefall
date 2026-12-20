@@ -1,12 +1,9 @@
 """Run the brain's host-dependent parts as on one OS, whatever OS runs the tests.
 
-A client only talks to a brain on its own machine (loopback), so a macOS
-client's gate always reads key names like a Mac brain and a Windows client's
-like a Windows brain. The brain follows the machine it runs on for its own OS (platforms.own_platform
-for a local run and the client-default platforms.local_platform) and key names
-(act/keys.py reads "delete" as forward delete on Windows). Gate and hold tests
-set both with `as_brain_host`, so a macOS shortcut test checks the same thing
-on a Mac, Linux and Windows runner (tests/conftest.py checks it).
+Use as_brain_host to pin both the key names and the default platform for
+older clients. For example, "delete" means forward delete on a Windows
+brain. When the client and brain run on different systems, set the client
+platform separately so the test exercises that combination on any runner.
 """
 
 from __future__ import annotations
