@@ -121,7 +121,7 @@ impl Portal {
                 let _ = self.conn.clone().close();
                 return Err(format!(
                     "the portal did not answer {method} within {} s",
-                    timeout.as_secs()
+                    timeout.as_secs_f64()
                 ));
             }
         };
@@ -581,33 +581,8 @@ mod tests {
     fn timed_out_request_releases_its_bus_connection() {
         use zbus::blocking::fdo::DBusProxy;
 
-        use std::io::{BufRead, BufReader};
-        use std::process::{Child, Command, Stdio};
-
-        struct Daemon(Child);
-        impl Drop for Daemon {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut daemon = Daemon(
-            Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut address = String::new();
-        BufReader::new(daemon.0.stdout.take().unwrap())
-            .read_line(&mut address)
-            .unwrap();
-        let connect = || {
-            zbus::blocking::connection::Builder::address(address.trim())
-                .unwrap()
-                .build()
-                .unwrap()
-        };
+        let bus = crate::test_bus::TestBus::start();
+        let connect = || bus.connection().method_timeout(CALL_TIMEOUT).build().unwrap();
         let service = connect();
         service.request_name(DESTINATION).unwrap();
         service.object_server().at(OBJECT, SilentPortal).unwrap();
@@ -627,7 +602,7 @@ mod tests {
                 Duration::from_millis(30),
             )
             .unwrap_err();
-        assert!(error.contains("did not answer"), "{error}");
+        assert!(error.contains("did not answer CreateSession within 0.03 s"), "{error}");
         drop(client);
         for _ in 0..100 {
             if !dbus.name_has_owner(name.clone().into()).unwrap() {
