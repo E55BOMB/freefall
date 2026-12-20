@@ -581,6 +581,56 @@ mod tests {
         assert_eq!(streams(props), vec![want]);
     }
 
+    struct EarlyPortal;
+
+    #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
+    impl EarlyPortal {
+        async fn create_session(
+            &self,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let path = portal::request_path(header.sender().unwrap().as_str(), token);
+            let results = HashMap::from([("session_handle", Value::from("/session/early"))]);
+            // Queue the signal before zbus sends the method reply.
+            conn.emit_signal(
+                None::<&str>,
+                path.as_str(),
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(0u32, results),
+            )
+            .await
+            .unwrap();
+            OwnedObjectPath::try_from(path).unwrap()
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn response_before_method_reply_reaches_the_waiter() {
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connection().build().unwrap();
+        service.object_server().at(OBJECT, EarlyPortal).unwrap();
+        service.request_name(DESTINATION).unwrap();
+        let mut client = Portal {
+            conn: bus.connection().method_timeout(CALL_TIMEOUT).build().unwrap(),
+            tokens: 0,
+        };
+        // Bound a missed signal without waiting out the full picker timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.create_session("org.freedesktop.portal.ScreenCast"));
+        });
+        let session = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("missed early Response")
+            .unwrap();
+        assert_eq!(session.as_str(), "/session/early");
+    }
+
     #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn rejected_request_releases_the_bus_connection() {
