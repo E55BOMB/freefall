@@ -120,3 +120,7 @@ def test_app_confirmation_summary_escapes_the_line_and_target(monkeypatch):
     summary = session.asked["summary"]
     assert "\\r" in summary and "\r" not in summary
     assert summary == 'press return\\r[confirm] wait 1 (button "Delete\\rselected")'
+
+    forced = Verdict("confirm", "second send\ncheck again", force=True)
+    assert asyncio.run(gate.ask(cmd, forced)) is False
+    assert session.asked["summary"] == "press return\\r[confirm] wait 1 (second send\\ncheck again)"
