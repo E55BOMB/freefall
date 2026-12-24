@@ -24,6 +24,7 @@ use crate::keysyms;
 use crate::monitor;
 use crate::pixels::{self, Canvas, PixelFormat};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
+use crate::restore;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
@@ -134,17 +135,65 @@ impl Portal {
     }
 
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
-    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
-        const SC: &str = "org.freedesktop.portal.ScreenCast";
-        const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+    /// session). `private` is the `--private` name in Private mode (a window
+    /// source), None for full screen. Shows the compositor's picker unless a
+    /// saved restore token for this kind of session still works (public
+    /// #2608, `restore`).
+    pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        let key = restore::Key::new(remote, private);
+        let store = restore::store_for(&key);
+        let (session, restored) = restore::start_with(store.as_ref(), &key, |token| {
+            self.start_once(private.is_some(), remote, token)
+        })?;
+        // A remembered window skips the picker: say which, and how to pick again.
+        if let (true, Some(s)) = (restored, &store)
+            && let Some(line) = restore::restored_line(&key, s)
+        {
+            println!("{line}");
+        }
+        Ok(session)
+    }
+
+    /// One try at the whole portal sequence, sending `restore_token` when
+    /// given: the session and the new token `Start` returned.
+    fn start_once(
+        &mut self,
+        private: bool,
+        remote: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(PortalSession, Option<String>), String> {
         let session = self.create_session(if remote { RD } else { SC })?;
-        let handle = ObjectPath::from(&session);
+        let started = self.select_and_start(&session, private, remote, restore_token);
+        if started.is_err() {
+            // A session left open would keep its grant (and an indicator).
+            close_session(&self.conn, &session);
+        }
+        let (stream, fd, new_token) = started?;
+        Ok((
+            PortalSession {
+                conn: self.conn.clone(),
+                handle: session,
+                stream,
+                fd: Some(fd),
+            },
+            new_token,
+        ))
+    }
+
+    fn select_and_start(
+        &mut self,
+        session: &OwnedObjectPath,
+        private: bool,
+        remote: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(Stream, OwnedFd, Option<String>), String> {
+        let handle = ObjectPath::from(session);
         if remote {
             let token = self.token();
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
         // SelectSources is allowed only once per session. An unsupported
@@ -162,7 +211,7 @@ impl Portal {
             .and_then(|reply| reply.body().deserialize::<OwnedValue>().ok())
             .and_then(|value| u32::try_from(value).ok());
         let token = self.token();
-        let o = source_options(&token, private, modes);
+        let o = source_options(&token, private, modes, remote, restore_token);
         self.request(SC, "SelectSources", &token, &(&handle, o))?;
         let token = self.token();
         let mut o = Options::new();
@@ -173,6 +222,10 @@ impl Portal {
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
             return Err("Private mode needs a window, and a whole screen was picked".into());
         }
+        let new_token = results.get("restore_token").and_then(|v| match &**v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        });
         let fd: OwnedFd = self
             .conn
             .call_method(
@@ -186,16 +239,17 @@ impl Portal {
             .body()
             .deserialize()
             .map_err(e)?;
-        Ok(PortalSession {
-            conn: self.conn,
-            handle: session,
-            stream,
-            fd: Some(fd),
-        })
+        Ok((stream, fd, new_token))
     }
 }
 
-fn source_options(token: &str, private: bool, cursor_modes: Option<u32>) -> Options<'_> {
+fn source_options<'a>(
+    token: &'a str,
+    private: bool,
+    cursor_modes: Option<u32>,
+    remote: bool,
+    restore_token: Option<&str>,
+) -> Options<'a> {
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token));
     o.insert("types", Value::from(portal::source_type(private)));
@@ -203,7 +257,33 @@ fn source_options(token: &str, private: bool, cursor_modes: Option<u32>) -> Opti
     if cursor_modes.is_some_and(|m| m & portal::CURSOR_EMBEDDED != 0) {
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
     }
+    add_restore(&mut o, remote, restore::Step::SelectSources, restore_token);
     o
+}
+
+const SC: &str = "org.freedesktop.portal.ScreenCast";
+const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+
+/// `persist_mode` and the saved `restore_token`, on the call `restore`
+/// says this kind of session is remembered on.
+fn add_restore(o: &mut Options<'_>, remote: bool, step: restore::Step, token: Option<&str>) {
+    for (k, v) in restore::options(remote, step, token) {
+        let v = match v {
+            restore::Opt::U32(n) => Value::from(n),
+            restore::Opt::Str(s) => Value::from(s),
+        };
+        o.insert(k, v);
+    }
+}
+
+fn close_session(conn: &Connection, handle: &OwnedObjectPath) {
+    let _ = conn.call_method(
+        Some(DESTINATION),
+        handle,
+        Some("org.freedesktop.portal.Session"),
+        "Close",
+        &(),
+    );
 }
 
 fn parse_streams(v: &Value) -> Vec<Stream> {
@@ -297,13 +377,7 @@ impl PortalSession {
 
 impl Drop for PortalSession {
     fn drop(&mut self) {
-        let _ = self.conn.call_method(
-            Some(DESTINATION),
-            &self.handle,
-            Some("org.freedesktop.portal.Session"),
-            "Close",
-            &(),
-        );
+        close_session(&self.conn, &self.handle);
     }
 }
 
@@ -484,8 +558,9 @@ impl Input for RemoteInput {
 // ------------------------------------------------------------------ stop shortcut
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+/// activations from a thread: the keys the compositor bound. Fails when the
+/// portal backend lacks it or binds no keys.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
@@ -522,7 +597,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+    let keys = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
         .destination(DESTINATION)
         .map_err(e)?
@@ -556,7 +631,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
             }
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    Ok(())
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -567,12 +642,14 @@ mod tests {
     fn select_sources_only_requests_an_advertised_embedded_cursor() {
         // Missing on ScreenCast v1, hidden only, or hidden and metadata.
         for modes in [None, Some(1), Some(1 | 4)] {
-            let options = source_options("token", true, modes);
+            let options = source_options("token", true, modes, false, Some("saved"));
+            assert_eq!(options["restore_token"], Value::from("saved"));
             assert!(!options.contains_key("cursor_mode"));
             assert_eq!(options["types"], Value::from(portal::SOURCE_WINDOW));
             assert_eq!(options["multiple"], Value::from(false));
         }
-        let options = source_options("token", false, Some(1 | 2 | 4));
+        let options = source_options("token", false, Some(1 | 2 | 4), true, Some("saved"));
+        assert!(!options.contains_key("restore_token")); // Remote restores on SelectDevices.
         assert_eq!(options["cursor_mode"], Value::from(portal::CURSOR_EMBEDDED));
         assert_eq!(options["types"], Value::from(portal::SOURCE_MONITOR));
     }
