@@ -186,8 +186,8 @@ pub(crate) fn res() -> &'static Res {
         Res {
             prefix: PyRe::plain(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?"),
             call: PyRe::plain(r"^([A-Za-z_]+)\((.*)\)\s*;?$"),
-            // Structural breaks are rejected before matching. Keep quoted LF.
-            verb: PyRe::new(r"([A-Za-z_]+)\b(.*)$", dotall),
+            // Keep the single-line match so direct callers also drop quoted LF.
+            verb: PyRe::plain(r"([A-Za-z_]+)\b(.*)$"),
             num: PyRe::plain(NUM),
             element: PyRe::new(r"#(\d{1,6})\b(.*)$", dotall),
             point: PyRe::new(&format!(r"({NUM})[\s,]+({NUM})(.*)$"), dotall),
@@ -443,8 +443,7 @@ fn element_line(
     Some(Parsed::Command(cmd))
 }
 
-/// True for a LINE_BREAKS character in command syntax rather than inside a
-/// quoted argument, where a line break is ordinary typed or spoken text.
+/// Return whether a line break occurs outside a quoted argument.
 fn unquoted_line_break(text: &str) -> bool {
     let mut quote: Option<char> = None;
     let mut escaped = false;

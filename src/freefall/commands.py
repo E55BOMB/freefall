@@ -391,8 +391,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
 
 def _unquoted_line_break(text: str) -> bool:
-    """True for a LINE_BREAKS character in command syntax rather than inside a
-    quoted argument, where a line break is ordinary typed or spoken text."""
+    """Return whether a line break occurs outside a quoted argument."""
     quote = ""
     escaped = False
     for ch in text:
@@ -424,9 +423,8 @@ def parse_line(
         return None
     if _unquoted_line_break(s):
         return Rejected(raw=s, reason=LINE_BREAK_REASON, index=index)
-    # The guard above rejects structural breaks. Keep a quoted LF in
-    # the argument so the gate can assess the full text.
-    m = re.match(r"([A-Za-z_]+)\b(.*)$", s, re.S)
+    # Keep the single-line match so direct callers also drop quoted LF.
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
     if not m:
         return None
     verb = m.group(1).lower()
@@ -449,7 +447,7 @@ def parse_line(
 
     verb_word = m.group(1)
     if verb == "ink":
-        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest, re.S)
+        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
         if sub_verb not in INK_VERBS:
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")

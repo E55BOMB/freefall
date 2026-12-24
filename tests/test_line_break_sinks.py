@@ -42,7 +42,12 @@ def test_line_parser_feed_rejects_the_whole_payload_as_one_line():
     assert parsed[0].reason == LINE_BREAK_REASON
 
 
-@pytest.mark.parametrize(("brk", "escaped"), [("\r", "\\r"), ("\n", "\\n")])
+@pytest.mark.parametrize("line", ['type "a\nb"', 'answer "x\n"', 'task add "\n"', 'press return "a\nb"'])
+def test_direct_parse_drops_quoted_lf(line):
+    assert parse_line(line) is None
+
+
+@pytest.mark.parametrize(("brk", "escaped"), [("\r", "\\r"), ("\u2028", "\\u2028")])
 def test_quoted_text_keeps_line_breaks_for_the_gate_and_shows_them_safely(monkeypatch, brk, escaped):
     as_brain_host(monkeypatch, "linux")
     parsed = parse_line(f'type "line one{brk}line two"')
@@ -55,7 +60,7 @@ def test_quoted_text_keeps_line_breaks_for_the_gate_and_shows_them_safely(monkey
 
 
 def test_a_quoted_suffix_cannot_hide_a_break_after_a_key():
-    parsed = parse_line('press return "line one\nline two"')
+    parsed = parse_line('press return "line one\rline two"')
     assert isinstance(parsed, Rejected) and parsed.reason == LINE_BREAK_REASON
 
 
