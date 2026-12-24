@@ -18,6 +18,7 @@ from typing import TextIO
 
 from . import __version__, app_status, platforms
 from .config import Config, ConfigError, load_config, split_spec
+from .platforms import THIS_COMPUTER
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -486,6 +487,15 @@ PERM_PANES = {
 }
 
 
+def _pane_label(label: str, mac: tuple[int, int] | None) -> str:
+    """The page System Settings shows for `label` on this macOS. On 27.0 to
+    27.2 there is no Privacy & Security > Accessibility row: the switch is
+    under Device Control and Data Access (public #1582, #1595)."""
+    if label == "Accessibility" and app_status.opens_device_control(mac):
+        return app_status.DEVICE_CONTROL_PAGE
+    return label
+
+
 def _host_app() -> str:
     """Plain name of the app that owns this terminal's permissions."""
     term = os.environ.get("TERM_PROGRAM", "")
@@ -507,6 +517,7 @@ def doctor_fixes(
     host_app: str = "your terminal app",
     app: tuple[str | None, bool | None] = (None, None),
     app_installed: bool = False,
+    mac: tuple[int, int] | None = None,
 ) -> list[str]:
     """Plain-word fixes for what `doctor` found. Empty list = nothing to fix.
 
@@ -516,8 +527,11 @@ def doctor_fixes(
 
     `app_installed`: Freefall.app is on this Mac. The terminal's permissions
     are then not fixes (they only matter for `freefall run` in this terminal, and
-    turning them on does nothing for the app); see terminal_permission_fixes."""
-    fixes: list[str] = [] if app_installed else terminal_permission_fixes(perms, host_app)
+    turning them on does nothing for the app); see terminal_permission_fixes.
+
+    `mac` is the macOS (major, minor) that picks the Settings page names;
+    None means this Mac's own."""
+    fixes: list[str] = [] if app_installed else terminal_permission_fixes(perms, host_app, mac)
     _model_fixes(fixes, key_vendors, local_up, cfg, app)
     return fixes
 
@@ -538,9 +552,12 @@ def all_good_line(has_app: bool, terminal_ready: bool) -> str:
     return line
 
 
-def terminal_permission_fixes(perms: list[tuple[str, str, str]], host_app: str) -> list[str]:
+def terminal_permission_fixes(
+    perms: list[tuple[str, str, str]], host_app: str, mac: tuple[int, int] | None = None
+) -> list[str]:
     """Fixes for the permissions of the app that runs this terminal."""
     fixes: list[str] = []
+    mac = mac or app_status.mac_version()
     for name, status, _why in perms:
         if name == "Microphone":
             if status == "DENIED":
@@ -552,6 +569,7 @@ def terminal_permission_fixes(perms: list[tuple[str, str, str]], host_app: str) 
         if status == "ok" or name not in PERM_PANES:
             continue
         pane, label, effect = PERM_PANES[name]
+        label = _pane_label(label, mac)
         fixes.append(
             f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
             f"{host_app}, then quit and reopen it. Shortcut: "
@@ -695,21 +713,21 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         if missing:
             fix = (
                 f"Voice uses {cfg.stt}, which needs {KEY_ENV_FOR.get(key, 'a ' + key + ' key')}. Set it, or keep "
-                "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                f"the voice on {THIS_COMPUTER} with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
             )
         return line, fix
     base = cfg.base_url_unchecked(LOCAL_VENDOR)
     status = asyncio.run((probe or probe_local)(base))
-    line = f"{cfg.stt}, audio stays on this Mac: {status}{lang}"
+    line = f"{cfg.stt}, audio stays on {THIS_COMPUTER}: {status}{lang}"
     if status.startswith("answers"):
         return line, None
     if status.startswith("REFUSED"):
         return line, (
-            f"The local speech-to-text URL is not on this Mac ({base}). Set "
+            f"The local speech-to-text URL is not on {THIS_COMPUTER} ({base}). Set "
             "FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:8178/v1."
         )
     return line, (
-        f"Voice is set to stay on this Mac, but no local Whisper server answers at {base}. "
+        f"Voice is set to stay on {THIS_COMPUTER}, but no local Whisper server answers at {base}. "
         f"Start one (README: Voice that stays on your Mac): {LOCAL_STT_START}"
     )
 
@@ -844,7 +862,7 @@ def cmd_doctor(args) -> int:
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
-    print_report("Agent CLIs signed in on this Mac (their own status command only):")
+    print_report(f"Agent CLIs signed in on {THIS_COMPUTER} (their own status command only):")
     for line in agent_accounts_check():
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -1233,6 +1251,11 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 
 def cmd_run(args) -> int:
+    from .typed_text import scrub_console
+
+    # Output is often kept (a redirect, a terminal's scrollback file): a typed
+    # value prints as its length and kind only, like in the run log.
+    scrub_console()
     cfg = _config_from_args(args)
     # A blank path is falsy below and would quietly fall back to the mic or --text.
     if args.voice_file is not None and not args.voice_file.strip():
@@ -1482,7 +1505,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--stt",
         help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
-        "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
+        f"whisper-local to keep the audio on {THIS_COMPUTER} (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     mode = r.add_mutually_exclusive_group()
@@ -1725,7 +1748,12 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.stt = "off"
     from_app = os.environ.get(APP_KEYS_ENV)
     key_vendor = _key_vendor(cfg.provider)
-    if not _vendor_has_key(cfg, cfg.provider):
+    from .providers import spec_problem
+
+    if why := spec_problem(cfg.provider):
+        # public #2487: said at start, not as a bad_event on the first request.
+        notes.append(f"{why}: every request will fail until you name one, then restart this brain")
+    elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
         if from_app is not None:
             notes.append(
@@ -1757,7 +1785,7 @@ def serve_notes(cfg: Config) -> list[str]:
         try:
             notes.append(
                 f"speech-to-text {cfg.stt} at {loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR))}: "
-                "audio stays on this Mac"
+                f"audio stays on {THIS_COMPUTER}"
             )
         except LocalURLError as exc:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
@@ -1808,7 +1836,11 @@ def exit_with_app(stdin=None) -> None:
 
 def cmd_serve(args):
     from .server import serve
+    from .typed_text import scrub_console
 
+    # The app keeps this process's output as brain.log: a typed value in any
+    # line (an error, a traceback) prints as its length and kind only.
+    scrub_console()
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
