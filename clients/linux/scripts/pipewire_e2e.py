@@ -108,8 +108,16 @@ def run(binary, root, *, stop_server):
             env["FREEFALL_TEST_NODE"] = str(node)
             with child(env, binary, "--ignored", "--exact", "private_video_stream", "--nocapture") as check:
                 sink = wait_for(check, lambda: port("-i"), "capture input")
-                subprocess.run(["pw-link", source, sink], env=env, check=True, timeout=2)
-                wait_for(check, (Path(root) / "stop-video").exists, "request to stop the video source")
+
+                def link(*options):
+                    subprocess.run(["pw-link", *options, source, sink], env=env, check=True, timeout=2)
+
+                link()
+                wait_for(check, (Path(root) / "pause-video").exists, "pause request")
+                link("-d")
+                wait_for(check, (Path(root) / "resume-video").exists, "resume request")
+                link()
+                wait_for(check, (Path(root) / "stop-video").exists, "shutdown request")
                 stopped = server if stop_server else producer
                 stopped.terminate()
                 stopped.wait(timeout=3)

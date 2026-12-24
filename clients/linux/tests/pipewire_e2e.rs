@@ -18,40 +18,40 @@ fn private_video_stream() {
         node,
         ..Default::default()
     };
-    let mut source = PipeWireFrames::start(OwnedFd::from(socket).into(), &stream).unwrap();
-    let read = |frames: &PipeWireFrames| {
-        let f = frames.current().expect("a frame is available when start returns");
+    let source = PipeWireFrames::start(OwnedFd::from(socket).into(), &stream, false).unwrap();
+    let read = || {
+        let f = source.wait_frame(Duration::from_secs(3)).unwrap();
         assert_eq!([f.width, f.height], [320, 240]);
         pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format).unwrap()
     };
-    let first = read(&source);
+    let first = read();
     assert!(first.iter().any(|&v| v != 0));
-    // Let the generator advance. Until refresh, the capture still owns the
-    // first frame, even when the producer has already reused its buffer.
-    std::thread::sleep(Duration::from_millis(250));
-    assert!(read(&source) == first, "frame changed before refresh");
     let start = Instant::now();
-    loop {
-        source.refresh();
-        if read(&source) != first {
-            break;
-        }
+    while read() == first {
         assert!(start.elapsed() < Duration::from_secs(2), "stale video frame");
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    // The harness stops either the video source alone or the entire server.
-    std::fs::write(Path::new(&runtime).join("stop-video"), []).unwrap();
-    let start = Instant::now();
-    loop {
-        source.refresh();
-        if source.current().is_none() {
-            break;
+    // Unlink, then relink the same source. A pause clears old pixels but
+    // must not turn into a terminal stream error.
+    let signal = |name| std::fs::write(Path::new(&runtime).join(name), []).unwrap();
+    let wait_until_empty = || {
+        let start = Instant::now();
+        while source.wait_frame(Duration::ZERO).is_ok() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "last frame remained available"
+            );
+            std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "last frame remained available after source shutdown"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
+        assert!(source.wait_frame(Duration::from_millis(100)).is_err());
+    };
+    signal("pause-video");
+    wait_until_empty();
+    signal("resume-video");
+    assert!(read().iter().any(|&v| v != 0));
+
+    // The harness stops either the video source alone or the entire server.
+    signal("stop-video");
+    wait_until_empty();
 }
