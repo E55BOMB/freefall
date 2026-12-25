@@ -133,7 +133,7 @@ fn read_buffer(d: &mut spa::buffer::Data, offset: usize, len: usize, linear: boo
         spa::buffer::DataType::DmaBuf if linear => {
             let raw = d.as_raw();
             let fd = RawFd::try_from(raw.fd).map_err(|_| Skip::ShortBuffer)?;
-            read_dmabuf(fd, raw.mapoffset as usize, offset, len, raw.maxsize as usize).ok_or(Skip::ShortBuffer)
+            read_dmabuf(fd, raw.mapoffset as usize, offset, len).ok_or(Skip::ShortBuffer)
         }
         _ => Err(Skip::NotMapped),
     }
@@ -142,9 +142,12 @@ fn read_buffer(d: &mut spa::buffer::Data, offset: usize, len: usize, linear: boo
 /// Copies `len` bytes at `map_offset + offset` out of a DMA-BUF, mapped read-only and
 /// bracketed by `DMA_BUF_IOCTL_SYNC` so the GPU's writes are visible.
 /// `PW_STREAM_FLAG_MAP_BUFFERS` maps no DMA-BUF, so `Data::data` is `None`
-/// for them. `max` is the buffer's size as PipeWire gives it (0: unknown).
-/// From public #1496 by pdl-clay.
-fn read_dmabuf(fd: i32, map_offset: usize, offset: usize, len: usize, max: usize) -> Option<Vec<u8>> {
+/// for them. PipeWire's `maxsize` is not a bound for a DMA-BUF (niri sets
+/// it to 1). Check the absolute end against the descriptor size. If that
+/// size is unknown, only allow the original mapping from zero.
+/// https://docs.pipewire.org/page_dma_buf.html
+/// From public #1496 by pdl-clay; maxsize ignored from public #1857 by sx4im.
+fn read_dmabuf(fd: i32, map_offset: usize, offset: usize, len: usize) -> Option<Vec<u8>> {
     const PROT_READ: i32 = 1;
     const MAP_SHARED: i32 = 1;
     const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
@@ -174,12 +177,12 @@ fn read_dmabuf(fd: i32, map_offset: usize, offset: usize, len: usize, max: usize
     let relative_end = offset.checked_add(len)?;
     let start = map_offset.checked_add(offset)?;
     let end = start.checked_add(len)?;
-    if fd < 0 || len == 0 || (max > 0 && relative_end > max) || end > isize::MAX as usize {
+    if fd < 0 || len == 0 || end > isize::MAX as usize {
         return None;
     }
     // SAFETY: fd is the buffer's descriptor, valid while process() runs.
-    // DMA-BUF supports SEEK_END and SEEK_SET with zero displacement. The
-    // descriptor bound is absolute, unlike SPA's size from mapoffset.
+    // DMA-BUF supports SEEK_END and SEEK_SET with zero displacement.
+    // The read-only mapping is released after copying the requested bytes.
     unsafe {
         const SEEK_END: i32 = 2;
         const SEEK_SET: i32 = 0;
@@ -787,7 +790,7 @@ mod tests {
             flags: 0,
             fd: fd.into(),
             mapoffset: map_offset as u32,
-            maxsize: 8192,
+            maxsize: 1, // A placeholder must not truncate the read.
             data: std::ptr::null_mut(),
             chunk: std::ptr::null_mut(),
         };
@@ -799,42 +802,40 @@ mod tests {
             read_buffer(block, 10, 20, true).unwrap(),
             bytes[map_offset + 10..map_offset + 30]
         );
-        assert_eq!(read_buffer(block, 8191, 2, true), Err(Skip::ShortBuffer));
+        let remaining = bytes.len() - map_offset;
+        assert_eq!(read_buffer(block, remaining - 1, 2, true), Err(Skip::ShortBuffer));
 
-        assert_eq!(read_dmabuf(fd, 0, 10, 20, 8192).unwrap(), bytes[10..30]);
-        assert_eq!(read_dmabuf(fd, 0, 4096, 4096, 0).unwrap(), bytes[4096..8192]);
+        assert_eq!(read_dmabuf(fd, 0, 10, 20).unwrap(), bytes[10..30]);
+        assert_eq!(read_dmabuf(fd, 0, 4096, 4096).unwrap(), bytes[4096..8192]);
         // spa_data.mapoffset is the mmap base, not extra image bytes.
         assert_eq!(
-            read_dmabuf(fd, map_offset, 0, 20, 8192).unwrap(),
+            read_dmabuf(fd, map_offset, 0, 20).unwrap(),
             bytes[map_offset..map_offset + 20]
         );
         assert_eq!(
-            read_dmabuf(fd, map_offset, 10, 20, 8192).unwrap(),
+            read_dmabuf(fd, map_offset, 10, 20).unwrap(),
             bytes[map_offset + 10..map_offset + 30]
         );
         // An unaligned file offset forces the same EINVAL as a DMA-BUF
         // exporter that only accepts mmap at zero.
         assert_eq!(
-            read_dmabuf(fd, map_offset + 1, 7, 20, 27).unwrap(),
+            read_dmabuf(fd, map_offset + 1, 7, 20).unwrap(),
             bytes[map_offset + 8..map_offset + 28]
         );
         // An exact descriptor end works even with a nonzero mapping base.
         let tail = bytes.len() - 9;
-        assert_eq!(
-            read_dmabuf(fd, map_offset, map_offset - 9, 9, 0).unwrap(),
-            bytes[tail..]
-        );
-        assert_eq!(read_dmabuf(fd, map_offset, map_offset - 9, 10, 0), None);
-        assert_eq!(read_dmabuf(fd, map_offset + 1, 7, 20, 26), None);
-        assert_eq!(read_dmabuf(fd, map_offset, usize::MAX, 1, 0), None);
-        assert_eq!(read_dmabuf(fd, map_offset, 1, usize::MAX - map_offset, 0), None);
-        assert_eq!(read_dmabuf(fd, 0xffff_f000, 4103, 1, 0), None);
+        assert_eq!(read_dmabuf(fd, map_offset, remaining - 9, 9).unwrap(), bytes[tail..]);
+        assert_eq!(read_dmabuf(fd, map_offset, remaining - 9, 10), None);
+        assert_eq!(read_dmabuf(fd, map_offset + 1, remaining - 1, 1), None);
+        assert_eq!(read_dmabuf(fd, map_offset, usize::MAX, 1), None);
+        assert_eq!(read_dmabuf(fd, map_offset, 1, usize::MAX - map_offset), None);
+        assert_eq!(read_dmabuf(fd, 0xffff_f000, 4103, 1), None);
         // Past the buffer's size, empty, or no descriptor: nothing is mapped.
-        assert_eq!(read_dmabuf(fd, 0, 4096, 4097, 8192), None);
-        assert_eq!(read_dmabuf(fd, 0, 0, 0, 8192), None);
-        assert_eq!(read_dmabuf(-1, 0, 0, 4, 8192), None);
-        assert_eq!(read_dmabuf(fd, 0, usize::MAX, 2, 0), None);
-        assert_eq!(read_dmabuf(fd, usize::MAX, 0, 2, 0), None);
+        assert_eq!(read_dmabuf(fd, 0, bytes.len() - 1, 2), None);
+        assert_eq!(read_dmabuf(fd, 0, 0, 0), None);
+        assert_eq!(read_dmabuf(-1, 0, 0, 4), None);
+        assert_eq!(read_dmabuf(fd, 0, usize::MAX, 2), None);
+        assert_eq!(read_dmabuf(fd, usize::MAX, 0, 2), None);
         let _ = std::fs::remove_file(&path);
     }
 
